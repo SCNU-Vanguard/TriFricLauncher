@@ -167,9 +167,13 @@ class TriFricLauncher
         },
         this);
 
+    // 遥控断联或重连边沿均切入 RELAX，防止残留模式直接起转摩擦轮或拨弹
+    // Force Mode::RELAX on both RC loss and reconnect edges to prevent unintended spin-up
     cmd_.GetEvent().Register(CMD::CMD_EVENT_LOST_CTRL, lost_cb);
     cmd_.GetEvent().Register(CMD::CMD_EVENT_START_CTRL, lost_cb);
 
+    // 绑定 EventBinder 模式事件：RELAX / STOP / CONTINUOUS
+    // Register EventBinder mode transitions: RELAX / STOP / CONTINUOUS
     launcher_event_.Register(static_cast<uint32_t>(Mode::RELAX), mode_cb);
     launcher_event_.Register(static_cast<uint32_t>(Mode::STOP), mode_cb);
     launcher_event_.Register(static_cast<uint32_t>(Mode::CONTINUOUS), mode_cb);
@@ -291,6 +295,9 @@ class TriFricLauncher
         neck_suber.StartWaiting();
       }
 
+      // 更新三路 G4 摩擦轮与 M2006 拨弹反馈，同时校验脖子伸出标志在 200 ms 内保鲜
+      // Update 3x G4 friction ESCs and M2006 trigger feedback; require neck_extended
+      // freshness <= 200 ms
       fric_.Update();
       const bool trig_ok = (motor_trig_.Update() == LibXR::ErrorCode::OK);
       const bool online = trig_ok && fric_.IsOnline();
@@ -298,6 +305,8 @@ class TriFricLauncher
                            ((now_us - last_neck_us_).ToMillisecond() <= 200U);
       const auto& fb_trig = motor_trig_.GetFeedback();
 
+      // 转子多圈位置解缠：离线时清除展开态与发弹基准，避免重连角度跳变误计发弹
+      // Multi-turn rotor unwrap; clear unwrap and shot baseline when trigger goes offline
       if (trig_ok)
       {
         const float cur_wrap = fb_trig.abs_angle;
@@ -328,6 +337,10 @@ class TriFricLauncher
         mode_now = requested_mode_;
       }
 
+      // 安全互锁（任一电机离线、Mode::RELAX
+      // 或缩头/超时）：复位锁存并停转摩擦轮、释放拨弹电机 Safety interlock (offline,
+      // Mode::RELAX, or neck retracted/stale): reset latches, stop friction wheels, and
+      // relax trigger motor
       if (!online || (mode_now == Mode::RELAX) || !neck_ok)
       {
         ResetRunState();
@@ -349,6 +362,8 @@ class TriFricLauncher
         }
       }
 
+      // force_disable_ 尚未清除前继续抑制摩擦轮起转与拨弹输出
+      // Keep friction stopped and trigger relaxed until force_disable_ clears
       if (force_disable_)
       {
         fric_.Stop();
@@ -359,8 +374,9 @@ class TriFricLauncher
         continue;
       }
 
-      // 摩擦轮起转与就绪计数（须三路均在线且反馈 0xA5 正常转动）
-      // Spin-up check: requires all 3 G4 ESCs online and reporting 0xA5
+      // 摩擦轮起转与就绪计数（须三路均在线且反馈 0xA5 正常转动，维持满 fric_ready_ms
+      // 后就绪） Spin-up check: requires all 3 G4 ESCs online and reporting 0xA5 for
+      // fric_ready_ms
       fric_.SetTargetRpm(param_.fric_target_rpm);
       static_cast<void>(fric_.Send());
       if (fric_.IsRunning())
@@ -377,6 +393,8 @@ class TriFricLauncher
         fric_ready_ = false;
       }
 
+      // 若摩擦轮尚未就绪时扳机已按下，置位 need_release_，须松手一次后才允许击发
+      // Latch need_release_ if trigger is held before friction wheels are ready
       if (!fric_ready_ && cmd_data_.isfire)
       {
         need_release_ = true;
@@ -386,11 +404,15 @@ class TriFricLauncher
         need_release_ = false;
       }
 
+      // 最终击发许可：处于 CONTINUOUS 模式、摩擦轮就绪、扳机按下且已满足松手解锁
+      // Final fire permission: CONTINUOUS mode, friction ready, isfire true, and unlocked
       const bool want_fire = (mode_now == Mode::CONTINUOUS) && fric_ready_ &&
                              cmd_data_.isfire && !need_release_;
 
-      // 正向发弹估算（回拨行程不重复计入）
-      // Monotonic furthest-angle shot estimation (backoff excluded)
+      // 正向发弹估算：仅在正常供弹期间（排除 CONFIRM/PROCESS
+      // 回拨态）累计超过历史最远角的正向行程 Monotonic furthest-angle shot estimation:
+      // advance counter only on new forward travel outside CONFIRM/PROCESS jam-backoff
+      // states
       const float step_rad = (static_cast<float>(LibXR::TWO_PI) /
                               static_cast<float>(param_.bullets_per_rev)) *
                              param_.trig_reduction_ratio;
@@ -416,7 +438,8 @@ class TriFricLauncher
         furthest_rad_ = trig_total_rad_;
       }
 
-      // 卡弹状态机 / Jam detection and backoff state machine
+      // 卡弹检测与回拨状态机 (NORMAL -> SUSPECT -> CONFIRM -> PROCESS)
+      // Jam detection and backoff state machine (NORMAL -> SUSPECT -> CONFIRM -> PROCESS)
       const bool high_load =
           (std::fabs(fb_trig.torque) >= param_.jam_torque_threshold) ||
           (std::fabs(last_trig_curr_norm_) >= param_.jam_curr_norm_threshold);
@@ -425,6 +448,8 @@ class TriFricLauncher
         switch (jam_state_)
         {
           case JamState::NORMAL:
+            // 高力矩或高电流触发疑似堵转计时并记录当前转子基准角
+            // Enter SUSPECT on high torque/current and snapshot motion reference
             if (high_load)
             {
               jam_timer_ms_ = 0U;
@@ -434,6 +459,10 @@ class TriFricLauncher
             break;
 
           case JamState::SUSPECT:
+            // 负载回落则回到 NORMAL；若转子仍前进超过 jam_motion_reset_rad
+            // 则刷新基准并重置计时； 持续堵转满 jam_confirm_ms 后锁存回拨目标角并转入
+            // CONFIRM Return to NORMAL if load clears; reset timer on forward motion >=
+            // jam_motion_reset_rad; latch backoff target after jam_confirm_ms -> CONFIRM
             if (!high_load)
             {
               jam_state_ = JamState::NORMAL;
@@ -459,6 +488,8 @@ class TriFricLauncher
             break;
 
           case JamState::CONFIRM:
+            // 复位位置环与速度环 PID，准备进入闭环回拨
+            // Reset angle/speed PIDs and enter closed-loop backoff PROCESS
             jam_timer_ms_ = 0U;
             pid_trig_angle_.Reset();
             pid_trig_speed_.Reset();
@@ -466,6 +497,8 @@ class TriFricLauncher
             break;
 
           case JamState::PROCESS:
+            // 回拨到达误差窗口或超时 jam_process_ms 后返回 NORMAL 恢复供弹
+            // Exit PROCESS back to NORMAL upon arrival or jam_process_ms timeout
             jam_timer_ms_ += PERIOD_MS;
             if ((std::fabs(jam_backoff_target_rad_ - trig_total_rad_) <
                  param_.jam_arrive_rad) ||
@@ -479,16 +512,22 @@ class TriFricLauncher
       }
       else
       {
+        // 非发射状态时立即复位卡弹状态机
+        // Reset jam FSM whenever firing is inactive
         jam_state_ = JamState::NORMAL;
         jam_timer_ms_ = 0U;
       }
 
-      // 拨弹电机输出控制 / Trigger motor current control
+      // 拨弹电机输出控制：回拨位置环 / 射频斜坡速度环 / 停火主动制动与自由滑行过渡
+      // Trigger current control: jam backoff angle loop, ramped fire-rate loop, or
+      // stop brake-to-coast transition
       float out_curr_norm = 0.0f;
       if (want_fire)
       {
         if (jam_state_ == JamState::CONFIRM || jam_state_ == JamState::PROCESS)
         {
+          // 卡弹回拨路径：外环位置 PID -> 内环速度 PID，同时归零射频斜坡
+          // Backoff path: cascade angle->speed PID and zero fire_rate_ramp_
           const float omega_sp = pid_trig_angle_.Calculate(jam_backoff_target_rad_,
                                                            trig_total_rad_, PERIOD_S);
           out_curr_norm = pid_trig_speed_.Calculate(omega_sp, fb_trig.omega, PERIOD_S);
@@ -496,6 +535,10 @@ class TriFricLauncher
         }
         else
         {
+          // 射频选择路径：FireMode::AI 或 (FireMode::DEFAULT 且 CMD_AUTO_CTRL) 采用
+          // auto_shots_per_sec；FireMode::MANUAL 或操作手控制默认采用
+          // manual_shots_per_sec Fire-rate selection: AI or (DEFAULT in CMD_AUTO_CTRL)
+          // uses auto_shots_per_sec; MANUAL or OP_CTRL DEFAULT uses manual_shots_per_sec
           const bool use_auto_rate = (cmd_data_.fire_mode == CMD::FireMode::AI) ||
                                      ((cmd_data_.fire_mode == CMD::FireMode::DEFAULT) &&
                                       (cmd_.GetCtrlMode() == CMD::Mode::CMD_AUTO_CTRL));
@@ -514,6 +557,10 @@ class TriFricLauncher
       }
       else
       {
+        // 停火制动与滑行过渡：转速高于 stop_release_rotor_rpm 时以限幅电流主动制动，
+        // 降至阈值以下后复位速度 PID 并输出 0 电流自由停转
+        // Stop transition: active braking (clamped by stop_brake_curr_norm) above
+        // stop_release_rotor_rpm, then reset PID and coast at 0 current below threshold
         fire_rate_ramp_ = 0.0f;
         if (std::fabs(fb_trig.velocity) > param_.stop_release_rotor_rpm)
         {
